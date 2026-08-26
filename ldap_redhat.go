@@ -70,6 +70,7 @@ type UserRecord struct {
 	RhatAdjSvcDate string
 	Country        string // co — ISO 3166 country code (e.g. "US", "DEU")
 	Department     string // ou — organizational unit / department
+	EmployeeNumber string // employeeNumber — unique HR identifier used for RHID attribution
 }
 
 // userAttributes is the canonical list of LDAP attributes fetched for user lookups.
@@ -77,7 +78,7 @@ var userAttributes = []string{
 	"uid", "mail", "cn", "sn", "title", "manager",
 	"rhatCostCenter", "rhatCostCenterDesc", "rhatLocation",
 	"rhatJobCode", "rhatUUID", "rhatHireDate", "rhatTermDate", "rhatAdjSvcDate",
-	"co", "ou",
+	"co", "ou", "employeeNumber",
 }
 
 // entryToUserRecord converts an LDAP entry to a UserRecord.
@@ -99,6 +100,7 @@ func entryToUserRecord(entry *ldap.Entry) UserRecord {
 		RhatAdjSvcDate: entry.GetAttributeValue("rhatAdjSvcDate"),
 		Country:        entry.GetAttributeValue("co"),
 		Department:     entry.GetAttributeValue("ou"),
+		EmployeeNumber: entry.GetAttributeValue("employeeNumber"),
 	}
 }
 
