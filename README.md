@@ -14,6 +14,12 @@ A simple, clean Go library for LDAP authentication and user lookup with Red Hat 
 - **Development Automation**: Professional Makefile with 20+ commands
 - **Error Handling**: Enterprise-grade error reporting and validation
 
+## EnMaaS and IPA directory sync
+
+See [EnMaaS integration](ENMAAS.md) for UUID lookup, additional directory fields,
+paged reads, configurable manager DNs, custom CA trust, timeouts and failover.
+These additions preserve AIR's existing lookup APIs and field meanings.
+
 ## Installation
 
 ```bash

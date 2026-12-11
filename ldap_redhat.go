@@ -2,11 +2,11 @@ package ldap_redhat
 
 import (
 	"context"
-	"crypto/tls"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/go-ldap/ldap/v3"
 	"gopkg.in/yaml.v3"
@@ -17,14 +17,19 @@ const Version = "v1.3.0"
 
 // Config holds LDAP connection configuration
 type Config struct {
-	LdapServers   []string
-	Port          int
-	Username      string
-	Password      string
-	BaseDN        string
-	UseStartTLS   bool
-	VerifySSL     bool
-	TLSServerName string // Optional: Override ServerName for TLS verification (useful when connecting via IP)
+	LdapServers    []string
+	Port           int
+	Username       string
+	Password       string
+	BaseDN         string
+	UseStartTLS    bool
+	VerifySSL      bool
+	TLSServerName  string        // Optional TLS hostname override.
+	ManagerBaseDN  string        // Empty preserves the corporate manager DN used by AIR.
+	CAFile         string        // PEM CA bundle added to system roots; does not disable verification.
+	ConnectTimeout time.Duration // Per-server connection/TLS/bind limit; zero preserves no limit.
+	RequestTimeout time.Duration // Per-library-search limit; zero uses caller context only.
+	PageSize       uint32        // Zero preserves unpaged lookups. SearchUsers always pages (default 500).
 }
 
 // YAMLConfig represents the YAML configuration structure
@@ -33,12 +38,18 @@ type YAMLConfig struct {
 }
 
 type EnvConfig struct {
-	LdapServers  []string `yaml:"ldap_servers"`
-	Username     string   `yaml:"username"`
-	BaseDN       string   `yaml:"base_dn"`
-	UseStartTLS  bool     `yaml:"use_start_tls"`
-	VerifySSL    bool     `yaml:"verify_ssl"`
-	PasswordFile string   `yaml:"password_file"`
+	LdapServers    []string      `yaml:"ldap_servers"`
+	Username       string        `yaml:"username"`
+	BaseDN         string        `yaml:"base_dn"`
+	UseStartTLS    bool          `yaml:"use_start_tls"`
+	VerifySSL      bool          `yaml:"verify_ssl"`
+	PasswordFile   string        `yaml:"password_file"`
+	ManagerBaseDN  string        `yaml:"manager_base_dn"`
+	CAFile         string        `yaml:"ca_file"`
+	TLSServerName  string        `yaml:"tls_server_name"`
+	ConnectTimeout time.Duration `yaml:"connect_timeout"`
+	RequestTimeout time.Duration `yaml:"request_timeout"`
+	PageSize       uint32        `yaml:"page_size"`
 }
 
 // DefaultConfig holds the auto-loaded configuration
@@ -54,23 +65,35 @@ type Searcher struct {
 }
 
 type UserRecord struct {
-	UID            string
-	Email          string
-	DisplayName    string
-	Surname        string
-	Title          string
-	ManagerUID     string
-	CostCenter     string
-	CostCenterDesc string
-	RhatLocation   string
-	RhatJobCode    string
-	RhatUUID       string
-	RhatHireDate   string
-	RhatTermDate   string
-	RhatAdjSvcDate string
-	Country        string // co — ISO 3166 country code (e.g. "US", "DEU")
-	Department     string // ou — organizational unit / department
-	EmployeeNumber string // employeeNumber — unique HR identifier used for RHID attribution
+	DN                     string
+	GivenName              string
+	RhatOrganization       string
+	RhatJobTitle           string
+	RhatGeo                string
+	RhatOfficeLocation     string
+	RhatWorkerID           string
+	RhatSupervisorWorkerID string
+	RhatEmployeeSubType    string
+	RhatPersonType         string
+	RhatDeactivated        string
+	CountryCode            string // c; Country retains the existing co mapping.
+	UID                    string
+	Email                  string
+	DisplayName            string
+	Surname                string
+	Title                  string
+	ManagerUID             string
+	CostCenter             string
+	CostCenterDesc         string
+	RhatLocation           string
+	RhatJobCode            string
+	RhatUUID               string
+	RhatHireDate           string
+	RhatTermDate           string
+	RhatAdjSvcDate         string
+	Country                string // co — ISO 3166 country code (e.g. "US", "DEU")
+	Department             string // ou — organizational unit / department
+	EmployeeNumber         string // employeeNumber — unique HR identifier used for RHID attribution
 }
 
 // userAttributes is the canonical list of LDAP attributes fetched for user lookups.
@@ -78,29 +101,43 @@ var userAttributes = []string{
 	"uid", "mail", "cn", "sn", "title", "manager",
 	"rhatCostCenter", "rhatCostCenterDesc", "rhatLocation",
 	"rhatJobCode", "rhatUUID", "rhatHireDate", "rhatTermDate", "rhatAdjSvcDate",
-	"co", "ou", "employeeNumber",
+	"co", "ou", "employeeNumber", "givenName", "c", "rhatOrganization",
+	"rhatJobTitle", "rhatGeo", "rhatOfficeLocation", "rhatWorkerId",
+	"rhatSupervisorWorkerId", "rhatEmployeeSubType", "rhatPersonType", "rhatDeactivated",
 }
 
 // entryToUserRecord converts an LDAP entry to a UserRecord.
 func entryToUserRecord(entry *ldap.Entry) UserRecord {
 	return UserRecord{
-		UID:            entry.GetAttributeValue("uid"),
-		Email:          entry.GetAttributeValue("mail"),
-		DisplayName:    entry.GetAttributeValue("cn"),
-		Surname:        entry.GetAttributeValue("sn"),
-		Title:          entry.GetAttributeValue("title"),
-		ManagerUID:     entry.GetAttributeValue("manager"),
-		CostCenter:     entry.GetAttributeValue("rhatCostCenter"),
-		CostCenterDesc: entry.GetAttributeValue("rhatCostCenterDesc"),
-		RhatLocation:   entry.GetAttributeValue("rhatLocation"),
-		RhatJobCode:    entry.GetAttributeValue("rhatJobCode"),
-		RhatUUID:       entry.GetAttributeValue("rhatUUID"),
-		RhatHireDate:   entry.GetAttributeValue("rhatHireDate"),
-		RhatTermDate:   entry.GetAttributeValue("rhatTermDate"),
-		RhatAdjSvcDate: entry.GetAttributeValue("rhatAdjSvcDate"),
-		Country:        entry.GetAttributeValue("co"),
-		Department:     entry.GetAttributeValue("ou"),
-		EmployeeNumber: entry.GetAttributeValue("employeeNumber"),
+		DN:                     entry.DN,
+		GivenName:              entry.GetAttributeValue("givenName"),
+		CountryCode:            entry.GetAttributeValue("c"),
+		RhatOrganization:       entry.GetAttributeValue("rhatOrganization"),
+		RhatJobTitle:           entry.GetAttributeValue("rhatJobTitle"),
+		RhatGeo:                entry.GetAttributeValue("rhatGeo"),
+		RhatOfficeLocation:     entry.GetAttributeValue("rhatOfficeLocation"),
+		RhatWorkerID:           entry.GetAttributeValue("rhatWorkerId"),
+		RhatSupervisorWorkerID: entry.GetAttributeValue("rhatSupervisorWorkerId"),
+		RhatEmployeeSubType:    entry.GetAttributeValue("rhatEmployeeSubType"),
+		RhatPersonType:         entry.GetAttributeValue("rhatPersonType"),
+		RhatDeactivated:        entry.GetAttributeValue("rhatDeactivated"),
+		UID:                    entry.GetAttributeValue("uid"),
+		Email:                  entry.GetAttributeValue("mail"),
+		DisplayName:            entry.GetAttributeValue("cn"),
+		Surname:                entry.GetAttributeValue("sn"),
+		Title:                  entry.GetAttributeValue("title"),
+		ManagerUID:             entry.GetAttributeValue("manager"),
+		CostCenter:             entry.GetAttributeValue("rhatCostCenter"),
+		CostCenterDesc:         entry.GetAttributeValue("rhatCostCenterDesc"),
+		RhatLocation:           entry.GetAttributeValue("rhatLocation"),
+		RhatJobCode:            entry.GetAttributeValue("rhatJobCode"),
+		RhatUUID:               entry.GetAttributeValue("rhatUUID"),
+		RhatHireDate:           entry.GetAttributeValue("rhatHireDate"),
+		RhatTermDate:           entry.GetAttributeValue("rhatTermDate"),
+		RhatAdjSvcDate:         entry.GetAttributeValue("rhatAdjSvcDate"),
+		Country:                entry.GetAttributeValue("co"),
+		Department:             entry.GetAttributeValue("ou"),
+		EmployeeNumber:         entry.GetAttributeValue("employeeNumber"),
 	}
 }
 
@@ -120,70 +157,28 @@ type Identifier struct {
 const (
 	IDTUID = iota
 	IDTEmail
+	IDTUUID // rhatUUID; existing identifier values remain unchanged.
 )
 
 // NewSearcherFromEnv creates a searcher using environment variables
 func NewSearcherFromEnv() (*Searcher, error) {
 	config := Config{
-		LdapServers: []string{os.Getenv("LDAP_URL")},
-		Username:    os.Getenv("LDAP_BIND_DN"),
-		Password:    GetPasswordFromEnv(),
-		BaseDN:      os.Getenv("LDAP_BASE_DN"),
-		UseStartTLS: os.Getenv("LDAP_START_TLS") == "true",
-		VerifySSL:   os.Getenv("LDAP_VERIFY_SSL") != "false",
+		LdapServers:   []string{os.Getenv("LDAP_URL")},
+		Username:      os.Getenv("LDAP_BIND_DN"),
+		Password:      GetPasswordFromEnv(),
+		BaseDN:        os.Getenv("LDAP_BASE_DN"),
+		UseStartTLS:   os.Getenv("LDAP_START_TLS") == "true",
+		VerifySSL:     os.Getenv("LDAP_VERIFY_SSL") != "false",
+		ManagerBaseDN: os.Getenv("LDAP_MANAGER_BASE_DN"),
+		CAFile:        os.Getenv("LDAP_CA_FILE"),
+		TLSServerName: os.Getenv("LDAP_TLS_SERVER_NAME"),
 	}
 	return NewSearcher(config)
 }
 
 // NewSearcher creates a searcher with the given config
 func NewSearcher(config Config) (*Searcher, error) {
-	searcher := &Searcher{Config: config}
-	if len(config.LdapServers) == 0 {
-		return searcher, nil
-	}
-	ldapURL := config.LdapServers[0]
-	
-	// For ldaps:// URLs, use DialURL with custom TLS config if TLSServerName is set
-	var conn *ldap.Conn
-	var err error
-	if strings.HasPrefix(ldapURL, "ldaps://") && config.TLSServerName != "" {
-		serverName := config.TLSServerName
-		tlsConfig := &tls.Config{
-			InsecureSkipVerify: !config.VerifySSL,
-			ServerName:         serverName,
-		}
-		conn, err = ldap.DialURL(ldapURL, ldap.DialWithTLSConfig(tlsConfig))
-	} else {
-		conn, err = ldap.DialURL(ldapURL)
-	}
-	
-	if err != nil {
-		return nil, fmt.Errorf("failed to connect to LDAP server %s: %w", ldapURL, err)
-	}
-	if config.UseStartTLS {
-		serverName := config.TLSServerName
-		if serverName == "" {
-			serverName = ExtractHostname(ldapURL)
-		}
-		tlsConfig := &tls.Config{
-			InsecureSkipVerify: !config.VerifySSL,
-			ServerName:         serverName,
-		}
-		err = conn.StartTLS(tlsConfig)
-		if err != nil {
-			conn.Close()
-			return nil, fmt.Errorf("failed to start TLS: %w", err)
-		}
-	}
-	if config.Username != "" && config.Password != "" {
-		err = conn.Bind(config.Username, config.Password)
-		if err != nil {
-			conn.Close()
-			return nil, fmt.Errorf("failed to bind to LDAP: %w", err)
-		}
-	}
-	searcher.Conn = conn
-	return searcher, nil
+	return NewSearcherContext(context.Background(), config)
 }
 
 func (s *Searcher) Close() error {
@@ -201,6 +196,8 @@ func (s *Searcher) GetUser(ctx context.Context, id Identifier) (UserRecord, erro
 	switch id.Type {
 	case IDTUID:
 		filter = fmt.Sprintf("(uid=%s)", ldap.EscapeFilter(id.Value))
+	case IDTUUID:
+		filter = fmt.Sprintf("(rhatUUID=%s)", ldap.EscapeFilter(id.Value))
 	case IDTEmail:
 		filter = fmt.Sprintf("(mail=%s)", ldap.EscapeFilter(id.Value))
 	default:
@@ -210,10 +207,10 @@ func (s *Searcher) GetUser(ctx context.Context, id Identifier) (UserRecord, erro
 	if baseDN == "" {
 		baseDN = "ou=users,dc=redhat,dc=com"
 	}
-	result, err := s.Conn.Search(ldap.NewSearchRequest(
+	result, err := s.search(ctx, ldap.NewSearchRequest(
 		baseDN, ldap.ScopeWholeSubtree, ldap.NeverDerefAliases,
 		0, 0, false, filter, userAttributes, nil,
-	))
+	), s.Config.PageSize)
 	if err != nil {
 		return UserRecord{}, fmt.Errorf("LDAP search failed: %w", err)
 	}
@@ -238,6 +235,8 @@ func (s *Searcher) GetUsers(ctx context.Context, ids []Identifier) ([]UserRecord
 		switch id.Type {
 		case IDTUID:
 			parts = append(parts, fmt.Sprintf("(uid=%s)", ldap.EscapeFilter(id.Value)))
+		case IDTUUID:
+			parts = append(parts, fmt.Sprintf("(rhatUUID=%s)", ldap.EscapeFilter(id.Value)))
 		case IDTEmail:
 			parts = append(parts, fmt.Sprintf("(mail=%s)", ldap.EscapeFilter(id.Value)))
 		default:
@@ -250,19 +249,23 @@ func (s *Searcher) GetUsers(ctx context.Context, ids []Identifier) ([]UserRecord
 	if baseDN == "" {
 		baseDN = "ou=users,dc=redhat,dc=com"
 	}
-	result, err := s.Conn.Search(ldap.NewSearchRequest(
+	result, err := s.search(ctx, ldap.NewSearchRequest(
 		baseDN, ldap.ScopeWholeSubtree, ldap.NeverDerefAliases,
 		0, 0, false, filter, userAttributes, nil,
-	))
+	), s.Config.PageSize)
 	if err != nil {
 		return nil, fmt.Errorf("LDAP batch search failed: %w", err)
 	}
 
+	byUUID := map[string]UserRecord{}
 	byUID := map[string]UserRecord{}
 	byEmail := map[string]UserRecord{}
 	for _, entry := range result.Entries {
 		rec := entryToUserRecord(entry)
 		byUID[rec.UID] = rec
+		if rec.RhatUUID != "" {
+			byUUID[strings.ToLower(rec.RhatUUID)] = rec
+		}
 		if rec.Email != "" {
 			byEmail[strings.ToLower(rec.Email)] = rec
 		}
@@ -273,6 +276,8 @@ func (s *Searcher) GetUsers(ctx context.Context, ids []Identifier) ([]UserRecord
 		switch id.Type {
 		case IDTUID:
 			out[i] = byUID[id.Value]
+		case IDTUUID:
+			out[i] = byUUID[strings.ToLower(id.Value)]
 		case IDTEmail:
 			out[i] = byEmail[strings.ToLower(id.Value)]
 		}
@@ -310,19 +315,23 @@ func (s *Searcher) FindDirectReports(ctx context.Context, managerUID string, opt
 }
 
 func (s *Searcher) findReportsForUID(ctx context.Context, managerUID, baseDN string, excludeCountries []string) ([]UserRecord, error) {
-	managerDN := fmt.Sprintf("uid=%s,ou=users,dc=redhat,dc=com", ldap.EscapeFilter(managerUID))
+	managerBase := s.Config.ManagerBaseDN
+	if managerBase == "" {
+		managerBase = "ou=users,dc=redhat,dc=com"
+	}
+	managerDN := "uid=" + ldap.EscapeDN(managerUID) + "," + managerBase
 
 	var wcFilter string
 	for _, cc := range excludeCountries {
-		wcFilter += fmt.Sprintf("(!(co=%s))", strings.TrimSpace(cc))
+		wcFilter += fmt.Sprintf("(!(co=%s))", ldap.EscapeFilter(strings.TrimSpace(cc)))
 	}
 
-	filter := fmt.Sprintf("(&(manager=%s)%s)", managerDN, wcFilter)
+	filter := fmt.Sprintf("(&(manager=%s)%s)", ldap.EscapeFilter(managerDN), wcFilter)
 
-	result, err := s.Conn.Search(ldap.NewSearchRequest(
+	result, err := s.search(ctx, ldap.NewSearchRequest(
 		baseDN, ldap.ScopeWholeSubtree, ldap.NeverDerefAliases,
 		0, 0, false, filter, userAttributes, nil,
-	))
+	), s.Config.PageSize)
 	if err != nil {
 		return nil, fmt.Errorf("LDAP direct reports search failed for %s: %w", managerUID, err)
 	}
@@ -335,28 +344,41 @@ func (s *Searcher) findReportsForUID(ctx context.Context, managerUID, baseDN str
 }
 
 func (s *Searcher) walkReports(ctx context.Context, current []UserRecord, baseDN string, opt ReportSearchOptions, depth int) ([]UserRecord, error) {
-	if opt.MaxDepth > 0 && depth >= opt.MaxDepth {
-		return current, nil
+	return s.walkReportsSeen(ctx, current, baseDN, opt, depth, map[string]bool{})
+}
+
+func (s *Searcher) walkReportsSeen(ctx context.Context, current []UserRecord, baseDN string, opt ReportSearchOptions, depth int, seen map[string]bool) ([]UserRecord, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-
 	var all []UserRecord
-	all = append(all, current...)
-
+	var unique []UserRecord
 	for _, u := range current {
+		if u.UID != "" && seen[u.UID] {
+			continue
+		}
+		if u.UID != "" {
+			seen[u.UID] = true
+		}
+		unique = append(unique, u)
+	}
+	all = append(all, unique...)
+	if opt.MaxDepth > 0 && depth >= opt.MaxDepth {
+		return all, nil
+	}
+	for _, u := range unique {
 		if u.UID == "" {
 			continue
 		}
 		children, err := s.findReportsForUID(ctx, u.UID, baseDN, opt.ExcludeCountries)
 		if err != nil {
-			continue
+			return nil, err
 		}
-		if len(children) > 0 {
-			walked, err := s.walkReports(ctx, children, baseDN, opt, depth+1)
-			if err != nil {
-				continue
-			}
-			all = append(all, walked...)
+		walked, err := s.walkReportsSeen(ctx, children, baseDN, opt, depth+1, seen)
+		if err != nil {
+			return nil, err
 		}
+		all = append(all, walked...)
 	}
 	return all, nil
 }
@@ -401,6 +423,16 @@ func LoadConfigFromAll() Config {
 				config.Password = password
 			}
 		}
+	}
+
+	if config.ManagerBaseDN == "" {
+		config.ManagerBaseDN = os.Getenv("LDAP_MANAGER_BASE_DN")
+	}
+	if config.CAFile == "" {
+		config.CAFile = os.Getenv("LDAP_CA_FILE")
+	}
+	if config.TLSServerName == "" {
+		config.TLSServerName = os.Getenv("LDAP_TLS_SERVER_NAME")
 	}
 
 	// 3. Set defaults for boolean flags if not set in YAML
@@ -453,11 +485,17 @@ func tryLoadYAMLFile(configPath, env string) *Config {
 	}
 
 	config := &Config{
-		LdapServers: envConfig.LdapServers,
-		Username:    envConfig.Username,
-		BaseDN:      envConfig.BaseDN,
-		UseStartTLS: envConfig.UseStartTLS,
-		VerifySSL:   envConfig.VerifySSL,
+		LdapServers:    envConfig.LdapServers,
+		Username:       envConfig.Username,
+		BaseDN:         envConfig.BaseDN,
+		UseStartTLS:    envConfig.UseStartTLS,
+		VerifySSL:      envConfig.VerifySSL,
+		ManagerBaseDN:  envConfig.ManagerBaseDN,
+		CAFile:         envConfig.CAFile,
+		TLSServerName:  envConfig.TLSServerName,
+		ConnectTimeout: envConfig.ConnectTimeout,
+		RequestTimeout: envConfig.RequestTimeout,
+		PageSize:       envConfig.PageSize,
 	}
 
 	// Load password from YAML-specified file if configured
